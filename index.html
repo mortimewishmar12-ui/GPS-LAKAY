@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="fr"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>GPS Lakay</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<style>
+*{box-sizing:border-box}html,body{height:100%;margin:0}
+body{display:flex;flex-direction:column;font-family:'Segoe UI',system-ui,sans-serif;color:#1e293b;background:#f8fafc}
+header{display:flex;align-items:center;gap:10px;padding:12px 16px;background:#0f172a;color:#fff;font-size:20px;font-weight:700;border-bottom:4px solid #0d9488}
+.dot{width:22px;height:22px;border-radius:50% 50% 50% 0;transform:rotate(-45deg);background:#0d9488;border:5px solid #fff}
+#map{flex:1;min-height:200px}
+#panel{padding:12px;background:#fff;box-shadow:0 -4px 16px #0002;z-index:500}
+#msg{background:#f1f5f9;border-radius:12px;padding:10px 14px;margin-bottom:8px;max-height:90px;overflow:auto}
+.bar{display:flex;gap:8px}
+input{flex:1;min-width:0;padding:12px 16px;border:1px solid #cbd5e1;border-radius:24px;font-size:16px}
+button{border:0;border-radius:24px;padding:10px 16px;background:#0f172a;color:#fff;font-size:15px;cursor:pointer}
+#go{background:#0d9488}
+.chips{display:flex;gap:8px;overflow-x:auto;margin-bottom:8px}
+.chips button{background:#fff;color:#0f172a;border:1px solid #cbd5e1;white-space:nowrap;padding:6px 12px}
+header{letter-spacing:.3px}#panel{border-radius:20px 20px 0 0}button:hover{filter:brightness(1.15)}input:focus{outline:2px solid #0d9488;border-color:transparent}
+</style></head><body>
+<header><span class="dot"></span>GPS Lakay</header>
+<div id="map"></div>
+<div id="panel">
+  <div id="msg" aria-live="polite">Bonjour ! Où voulez-vous aller ?</div>
+  <div class="chips">
+    <button data-q="pharmacie">Pharmacies</button><button data-q="hôpital">Hôpitaux</button>
+    <button data-q="banque">Banques</button><button data-q="restaurant">Restaurants</button>
+    <button data-q="station essence">Essence</button><button id="stop">Arrêter le guidage</button>
+  </div>
+  <div class="bar">
+    <input id="q" aria-label="Votre demande" placeholder="Mennen m Delmas 33">
+    <button id="mic" aria-label="Parler">🎤</button>
+    <button id="go">OK</button>
+  </div>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+const map = L.map('map').setView([18.54, -72.33], 12);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom:19, attribution:'© OpenStreetMap'}).addTo(map);
+const layer = L.layerGroup().addTo(map);
+let me = null, watch = null, steps = [], step = 0;
+
+function say(text) {
+  $('msg').textContent = text;
+  if (!window.speechSynthesis) return;
+  speechSynthesis.cancel();
+  const u = new SpeechSynthesisUtterance(text);
+  u.lang = 'fr-FR';
+  speechSynthesis.speak(u);
+}
+async function getJSON(url, opt) {
+  const r = await fetch(url, opt);
+  if (!r.ok) throw new Error('Service indisponible (' + r.status + ')');
+  return r.json();
+}
+async function geocode(text) {
+  const d = await getJSON('https://nominatim.openstreetmap.org/search?format=json&limit=1&countrycodes=ht&q=' + encodeURIComponent(text));
+  if (!d.length) throw new Error('Je ne trouve pas ' + text);
+  return [+d[0].lat, +d[0].lon];
+}
+function position() {
+  return new Promise((ok, ko) => navigator.geolocation.getCurrentPosition(
+    p => ok(me = [p.coords.latitude, p.coords.longitude]),
+    () => ko(new Error('Activez la localisation, ou précisez une ville.')),
+    {enableHighAccuracy:true, timeout:15000}));
+}
+function stopGuide() {
+  if (watch !== null) navigator.geolocation.clearWatch(watch);
+  watch = null;
+}
+const TURN = {left:'tournez à gauche', right:'tournez à droite', 'slight left':'serrez à gauche', 'slight right':'serrez à droite', 'sharp left':'tournez fortement à gauche', 'sharp right':'tournez fortement à droite', uturn:'faites demi-tour', straight:'continuez tout droit'};
+function phrase(s) {
+  const m = s.maneuver;
+  if (m.type === 'arrive') return 'vous arrivez à destination';
+  const way = s.name ? ' sur ' + s.name : '';
+  if (/roundabout|rotary/.test(m.type)) return 'au rond-point, prenez la sortie ' + (m.exit || '') + way;
+  return (TURN[m.modifier] || 'continuez') + way;
+}
+function follow(p) {
+  me = [p.coords.latitude, p.coords.longitude];
+  here.setLatLng(me).addTo(map);
+  map.panTo(me);
+  const s = steps[step];
+  if (!s) return;
+  const d = map.distance(me, [s.maneuver.location[1], s.maneuver.location[0]]);
+  if (d < 40) {
+    say(phrase(s));
+    step++;
+    if (s.maneuver.type === 'arrive') stopGuide();
+  } else $('msg').textContent = 'Dans ' + Math.round(d) + ' m, ' + phrase(s);
+}
+const here = L.circleMarker([0,0], {radius:9, color:'#fff', fillColor:'#0d9488', fillOpacity:1});
+
+async function guide(dest, label) {
+  stopGuide();
+  const a = await position();
+  const d = await getJSON(`https://router.project-osrm.org/route/v1/driving/${a[1]},${a[0]};${dest[1]},${dest[0]}?overview=full&geometries=geojson&steps=true`);
+  if (!d.routes || !d.routes.length) throw new Error('Aucune route trouvée.');
+  const r = d.routes[0];
+  layer.clearLayers();
+  const line = L.geoJSON(r.geometry, {style:{weight:6, color:'#0f172a'}}).addTo(layer);
+  L.marker(dest).addTo(layer);
+  map.fitBounds(line.getBounds());
+  steps = r.legs[0].steps; step = 1;
+  say(`En route vers ${label}. ${(r.distance/1000).toFixed(1)} kilomètres, environ ${Math.round(r.duration/60)} minutes sans compter le trafic.`);
+  watch = navigator.geolocation.watchPosition(follow, () => say('Position perdue.'), {enableHighAccuracy:true});
+}
+function marker(pos, name) {
+  const box = document.createElement('div'), t = document.createElement('b'), btn = document.createElement('button');
+  t.textContent = name; btn.textContent = 'Y aller';
+  btn.onclick = () => guide(pos, name).catch(e => say(e.message));
+  box.append(t, document.createElement('br'), btn);
+  L.marker(pos).bindPopup(box).addTo(layer);
+}
+const CATS = ['pharmacie','hopital','banque','restaurant','ecole','hotel','essence','magasin','entreprise'];
+const WORDS = [/pharmaci|famasi/, /h[oô]pital|lopital|clinique/, /banque|bank/, /restaurant|restoran|manje/, /[eé]cole|lekol/, /h[oô]tel|otel/, /essence|station|gaz/, /magasin|boutique|magazen|march[eé]/, /entreprise|bureau/];
+const TAGS = ['["amenity"="pharmacy"]','["amenity"~"hospital|clinic"]','["amenity"="bank"]','["amenity"~"restaurant|fast_food"]','["amenity"="school"]','["tourism"="hotel"]','["amenity"="fuel"]','["shop"]','["office"]'];
+
+async function nearby(i, city) {
+  const c = city ? await geocode(city) : await position();
+  const query = `[out:json][timeout:25];nwr${TAGS[i]}(around:5000,${c[0]},${c[1]});out center 40;`;
+  const d = await getJSON('https://overpass-api.de/api/interpreter', {method:'POST', body:new URLSearchParams({data:query})});
+  const list = d.elements.map(e => ({p:[(e.center||e).lat, (e.center||e).lon], n:(e.tags&&e.tags.name)||'Sans nom'}));
+  try {
+    for (const l of await getJSON('/api/lieux'))
+      if (l.categorie === CATS[i] && map.distance(c, [l.lat,l.lon]) <= 5000) list.push({p:[l.lat,l.lon], n:l.nom});
+  } catch {} // sans serveur Node
+  stopGuide(); layer.clearLayers();
+  list.forEach(x => marker(x.p, x.n));
+  map.setView(c, 14);
+  say(list.length ? `J’ai trouvé ${list.length} résultats. Touchez un repère puis « Y aller ».` : 'Aucun résultat à 5 kilomètres.');
+}
+function keywords(text) {
+  const go = text.match(/^(?:mennen m(?:wen)?|am[eè]ne[- ]moi|route|wout|aller|ale)\s+(?:(?:vers|à|a|nan)\s+)?(.+)/i);
+  if (go) return {action:'route', lieu:go[1]};
+  const i = WORDS.findIndex(w => w.test(text.toLowerCase()));
+  if (i < 0) return {action:'adresse', lieu:text};
+  return {action:'lieux', categorie:CATS[i], lieu:text.split(/\s(?:à|a|nan|près de)\s/i)[1]};
+}
+async function run(text) {
+  if (!text.trim()) return;
+  $('msg').textContent = 'Je cherche…';
+  try {
+    let q;
+    try { q = await getJSON('/api/ask', {method:'POST', body:JSON.stringify({text})}); }
+    catch { q = keywords(text); }
+    const i = CATS.indexOf(q.categorie);
+    if (q.action === 'route' && q.lieu) await guide(await geocode(q.lieu), q.lieu);
+    else if (q.action === 'lieux' && i >= 0) await nearby(i, q.lieu);
+    else {
+      const name = q.lieu || text, p = await geocode(name);
+      stopGuide(); layer.clearLayers(); marker(p, name); map.setView(p, 15);
+      say(`Voici ${name}. Touchez le repère pour y aller.`);
+    }
+  } catch (e) { say(e.message); }
+}
+$('go').onclick = () => run($('q').value);
+$('q').onkeydown = e => { if (e.key === 'Enter') run($('q').value); };
+document.querySelectorAll('[data-q]').forEach(b => b.onclick = () => run(b.dataset.q));
+$('stop').onclick = () => { stopGuide(); layer.clearLayers(); say('Guidage arrêté.'); };
+$('mic').onclick = () => {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) return say('Ce navigateur ne permet pas la commande vocale.');
+  const rec = new SR();
+  rec.lang = 'fr-FR';
+  rec.onresult = e => { $('q').value = e.results[0][0].transcript.replace(/\.$/, ''); run($('q').value); };
+  rec.onerror = () => say('Je n’ai pas compris. Réessayez.');
+  $('msg').textContent = 'Je vous écoute…';
+  rec.start();
+};
+</script></body></html>
